@@ -114,8 +114,8 @@ class OcrRequirementError(OcrError):
         self.first_run_note = result.first_run_note
 
 # ── version ───────────────────────────────────────────────────────────────────
-__version__ = "0.6.0"
-OCR_OUTPUT_SCHEMA_VERSION = 4
+__version__ = "0.7.1"
+OCR_OUTPUT_SCHEMA_VERSION = 5
 TABLE_OUTPUT_VERSION = 1
 
 
@@ -831,6 +831,143 @@ MIN_LETTER_DIGIT_RATIO = 0.55
 MIN_WORD_SCORE = 0.5
 MAX_REPLACEMENT_RATIO = 0.05
 
+# Per-page routing: `native` pages keep the usable embedded text layer and may
+# feed the local Camelot stage; `ocr` pages are the only pages rendered and
+# handed to an OCR engine.
+ROUTE_NATIVE = "native"
+ROUTE_OCR = "ocr"
+# Fraction of the page area a placed image must cover before a text-less page is
+# treated as a page-dominating scan rather than incidental art (a logo/small
+# photo is ~1% of a letter page; a full-page scan is ~100%).
+RASTER_COVERAGE_THRESHOLD = 0.5
+
+
+def _readability_verdict(readability: dict[str, Any] | None) -> tuple[bool, str | None]:
+    """Apply the shared thresholds to one readability sample."""
+    if readability is None:
+        return True, None
+    letters = readability.get("letter_digit_ratio", 0.0)
+    words = readability.get("word_score", 0.0)
+    repl = readability.get("replacement_ratio", 0.0)
+    readable = (
+        letters >= MIN_LETTER_DIGIT_RATIO
+        and words >= MIN_WORD_SCORE
+        and repl <= MAX_REPLACEMENT_RATIO
+    )
+    if readable:
+        return True, None
+    return False, (
+        f"unreadable text layer (letters={letters}, words={words}, repl={repl})"
+    )
+
+
+def _decide_page_route(
+    page_number: int,
+    chars: int,
+    readability: dict[str, Any] | None,
+    image_coverage: float | None,
+) -> dict[str, Any]:
+    """Choose `native` or `ocr` for one page from its own signals.
+
+    The decision is self-contained per page: readable embedded text always stays
+    native, however short, so a cover page or a heading-only page is never sent
+    to OCR. A page with no embedded text is routed to OCR — it may carry a scan
+    or vector-rendered text — and is reported as raster-dominant or simply
+    "no embedded text"; it is never labelled blank, because these signals cannot
+    prove a page is empty of vector-rendered text.
+    """
+    route: dict[str, Any] = {
+        "page": page_number,
+        "chars": chars,
+        "route": ROUTE_OCR,
+        "text_layer_rejected": False,
+        "rasterized": False,
+        "image_coverage": image_coverage,
+    }
+    if chars > 0:
+        readable, unreadable_reason = _readability_verdict(readability)
+        if readable:
+            # Sparse but readable text is usable; keep it local regardless of
+            # page density or incidental images elsewhere in the document.
+            route.update(route=ROUTE_NATIVE, reason="usable text layer")
+            return route
+        route.update(
+            text_layer_rejected=True,
+            reason=unreadable_reason or "unreadable text layer",
+        )
+        return route
+    # No embedded text at all.
+    if image_coverage is not None and image_coverage >= RASTER_COVERAGE_THRESHOLD:
+        route.update(
+            rasterized=True,
+            reason=(
+                f"raster image covers {round(image_coverage, 2)} of the page; "
+                "no embedded text"
+            ),
+        )
+        return route
+    route.update(
+        reason=(
+            "no embedded text; may be a scan or vector-rendered text "
+            "(blank not proven)"
+        ),
+    )
+    return route
+
+
+def _routing_summary(page_routes: list[dict[str, Any]]) -> dict[str, Any]:
+    native = [route["page"] for route in page_routes if route["route"] == ROUTE_NATIVE]
+    ocr = [route["page"] for route in page_routes if route["route"] == ROUTE_OCR]
+    return {
+        "pages": len(page_routes),
+        "native_pages": native,
+        "ocr_pages": ocr,
+        "counts": {
+            "native": len(native),
+            "ocr": len(ocr),
+            "pages": len(page_routes),
+        },
+    }
+
+
+def _split_selected_pages(
+    selected_pages: list[int],
+    probe: dict[str, Any] | None,
+    input_type: str,
+) -> tuple[list[int], list[int]]:
+    """Split selected pages into (native, ocr) preserving original order.
+
+    Native pages keep the embedded text layer (and may feed Camelot); OCR pages
+    are the only pages rendered and handed to an engine. When a probe has no
+    per-page routes, the document-level decision applies to every page so an
+    image input or a mocked probe keeps existing behavior.
+    """
+    if input_type == "image":
+        return [], list(selected_pages)
+    routes = (probe or {}).get("page_routes")
+    if routes:
+        route_by_page = {route["page"]: route["route"] for route in routes}
+        native = [
+            page for page in selected_pages
+            if route_by_page.get(page) == ROUTE_NATIVE
+        ]
+        ocr = [
+            page for page in selected_pages
+            if route_by_page.get(page) != ROUTE_NATIVE
+        ]
+        return native, ocr
+    if probe and probe.get("needs_ocr"):
+        return [], list(selected_pages)
+    return list(selected_pages), []
+
+
+def _merge_pagewise(
+    native_pages: list[dict[str, Any]],
+    ocr_pages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Merge native and OCR page results in original page order."""
+    return sorted([*native_pages, *ocr_pages], key=lambda page: page["n"])
+
 
 def decide_probe(signals: dict[str, Any]) -> dict[str, Any]:
     """Apply the canonical text-layer decision to collected probe signals."""
@@ -856,22 +993,7 @@ def decide_probe(signals: dict[str, Any]) -> dict[str, Any]:
     # Readability is scored when sample text is available; if scoring could not
     # run (no text extracted), fall back to the density-only decision so we do
     # not reject legitimate text on missing signals.
-    readable = True
-    unreadable_reason = None
-    if readability is not None:
-        letters = readability.get("letter_digit_ratio", 0.0)
-        words = readability.get("word_score", 0.0)
-        repl = readability.get("replacement_ratio", 0.0)
-        readable = (
-            letters >= MIN_LETTER_DIGIT_RATIO
-            and words >= MIN_WORD_SCORE
-            and repl <= MAX_REPLACEMENT_RATIO
-        )
-        if not readable:
-            unreadable_reason = (
-                f"unreadable text layer (letters={letters}, words={words}, "
-                f"repl={repl})"
-            )
+    readable, unreadable_reason = _readability_verdict(readability)
 
     text_layer_rejected = False
     if encrypted:
@@ -917,8 +1039,10 @@ def decide_probe(signals: dict[str, Any]) -> dict[str, Any]:
             4,
         )
 
-    return {
-        **signals,
+    result = {
+        key: value for key, value in signals.items() if key != "page_signals"
+    }
+    result.update({
         "status": status,
         "has_text_layer": has_text_layer,
         "needs_ocr": needs_ocr,
@@ -927,7 +1051,43 @@ def decide_probe(signals: dict[str, Any]) -> dict[str, Any]:
         "high_image_coverage": high_image_coverage,
         "font_unicode_coverage": font_coverage,
         "reason": "; ".join(reason_parts),
-    }
+    })
+    page_signals = signals.get("page_signals")
+    if page_signals is not None and not encrypted:
+        routes = [
+            _decide_page_route(
+                index + 1,
+                int(item.get("chars") or 0),
+                item.get("readability"),
+                item.get("image_coverage"),
+            )
+            for index, item in enumerate(page_signals)
+        ]
+        native_pages = [route for route in routes if route["route"] == ROUTE_NATIVE]
+        ocr_pages = [route for route in routes if route["route"] == ROUTE_OCR]
+        result["page_routes"] = routes
+        result["routing"] = _routing_summary(routes)
+        # Pagewise contract: a document needs OCR only when at least one page
+        # is routed to an OCR engine; any native pages are extracted locally.
+        result["needs_ocr"] = bool(ocr_pages)
+        result["has_text_layer"] = bool(native_pages)
+        result["text_layer_rejected"] = any(
+            route["text_layer_rejected"] for route in routes
+        )
+        if routes and not ocr_pages:
+            result["reason"] = (
+                f"{len(native_pages)}/{len(routes)} pages have usable text "
+                "layers; no OCR required"
+            )
+        elif ocr_pages:
+            rejected = [
+                route["page"] for route in routes if route["text_layer_rejected"]
+            ]
+            detail = f"{len(ocr_pages)}/{len(routes)} pages require OCR"
+            if rejected:
+                detail += f" (rejected text layers on pages {rejected})"
+            result["reason"] = detail
+    return result
 
 
 def probe_input(path: str, caps: Caps, verbose: bool = False) -> dict[str, Any]:
@@ -955,6 +1115,16 @@ def probe_input(path: str, caps: Caps, verbose: bool = False) -> dict[str, Any]:
             "non_unicode_fonts": None,
             "image_count": None,
             "smask_count": None,
+            "page_routes": [{
+                "page": 1,
+                "chars": 0,
+                "route": ROUTE_OCR,
+                "text_layer_rejected": False,
+                "rasterized": True,
+                "image_coverage": 1.0,
+                "reason": "image input requires OCR",
+            }],
+            "routing": _routing_summary([{"page": 1, "route": ROUTE_OCR}]),
         }
     return probe_pdf(path, caps, verbose)
 
@@ -1045,6 +1215,18 @@ def probe_pdf(path: str, caps: Caps, verbose: bool = False) -> dict[str, Any]:
 
     image_count = None
     smask_count = None
+    page_area = None
+    per_page_image_area: dict[int, float] = {}
+    if caps.bin_pdfinfo:
+        try:
+            for line in _run([caps.bin_pdfinfo, path]).stdout.splitlines():
+                if line.lower().startswith("page size:"):
+                    nums = re.findall(r"[\d.]+", line)
+                    if len(nums) >= 2:
+                        page_area = float(nums[0]) * float(nums[1])
+                    break
+        except Exception:
+            pass
     if caps.bin_pdfimages and not encrypted:
         try:
             rows = [
@@ -1056,8 +1238,44 @@ def probe_pdf(path: str, caps: Caps, verbose: bool = False) -> dict[str, Any]:
             smask_count = sum(
                 1 for row in rows if len(row) > 2 and row[2].lower() == "smask"
             )
+            # Sum placed image area per page in points (1/72 in). Columns:
+            # page num type width height color comp bpc enc interp obj xppi yppi.
+            for row in rows:
+                if len(row) < 14 or row[2].lower() == "smask":
+                    continue
+                try:
+                    page_number = int(row[0])
+                    width = float(row[3])
+                    height = float(row[4])
+                    xppi = float(row[12])
+                    yppi = float(row[13])
+                except (IndexError, ValueError):
+                    continue
+                if xppi <= 0 or yppi <= 0:
+                    continue
+                area = (width / xppi * 72) * (height / yppi * 72)
+                per_page_image_area[page_number] = (
+                    per_page_image_area.get(page_number, 0.0) + area
+                )
         except Exception:
             pass
+
+    page_signals = None
+    if not encrypted and per_page_chars:
+        page_signals = [
+            {
+                "chars": chars,
+                "readability": text_readability(text) if text.strip() else None,
+                "image_coverage": (
+                    round(per_page_image_area.get(index + 1, 0.0) / page_area, 4)
+                    if page_area
+                    else None
+                ),
+            }
+            for index, (chars, text) in enumerate(
+                zip(per_page_chars, per_page_text)
+            )
+        ]
 
     result = decide_probe({
         "path": os.path.abspath(path),
@@ -1071,6 +1289,7 @@ def probe_pdf(path: str, caps: Caps, verbose: bool = False) -> dict[str, Any]:
         "image_count": image_count,
         "smask_count": smask_count,
         "readability": readability,
+        "page_signals": page_signals,
     })
     _log(f"probe: {result['reason']}", verbose)
     return result
@@ -2438,17 +2657,33 @@ def to_json(pages_data: list[dict], meta: dict) -> str:
         and p["mean_conf"] < meta.get("min_conf", 60)
     ]
     vision_recs = [p["n"] for p in pages_data if p.get("flag") == "review-vision"]
+    native_pages = [p["n"] for p in pages_data if p.get("source") == "text_layer"]
+    ocr_pages = [
+        p["n"]
+        for p in pages_data
+        if p.get("source") not in (None, "text_layer", "skipped")
+    ]
     out = {
         "file": meta.get("file", ""),
         "engine": meta.get("engine", "auto"),
         "lang": meta.get("lang", ""),
         "dpi": meta.get("dpi", 0),
         "preprocess": meta.get("preprocess", "auto"),
+        "schema_version": OCR_OUTPUT_SCHEMA_VERSION,
         "pages": pages_data,
         "report": {
             "total_pages": len(pages_data),
             "low_conf_pages": low_conf,
             "recommend_vision": vision_recs,
+            "routing": {
+                "native_pages": native_pages,
+                "ocr_pages": ocr_pages,
+                "counts": {
+                    "native": len(native_pages),
+                    "ocr": len(ocr_pages),
+                    "pages": len(pages_data),
+                },
+            },
         },
     }
     return json.dumps(out, ensure_ascii=False, indent=2)
@@ -2545,6 +2780,89 @@ class RecognizeOptions:
     table_flavor: str = "auto"
 
 
+def _extract_native_pages(
+    path: str,
+    pages: list[int],
+    options: RecognizeOptions,
+    caps: Caps,
+    verbose: bool,
+) -> list[dict[str, Any]]:
+    """Extract usable text layers (and Camelot tables) for the given pages."""
+    texts = extract_text_layer(path, pages, caps)
+    layouts: dict[int, dict[str, Any]] = {}
+    tables_by_page: dict[int, list[dict[str, Any]]] = {}
+    table_page_issues: dict[int, list[str]] = {}
+    table_error = ""
+    if options.extract_tables:
+        try:
+            layouts = extract_text_layer_layout(path, pages, caps)
+            raw_tables = extract_text_pdf_tables(
+                path,
+                pages,
+                options.table_flavor,
+                verbose,
+            )
+            blocking_issues = {
+                "table_too_small",
+                "table_text_coverage_low",
+                "table_numeric_coverage_low",
+                "table_region_text_missing",
+                "table_parse_quality_low",
+            }
+            for page_number, tables in raw_tables.items():
+                layout = layouts.get(page_number)
+                if not layout:
+                    table_page_issues.setdefault(page_number, []).append(
+                        "table_layout_missing"
+                    )
+                    continue
+                normalized = []
+                for table in tables:
+                    table["bbox"] = _normalize_camelot_bbox(
+                        table.pop("raw_bbox"), layout["height"]
+                    )
+                    table["issues"] = _validate_table(table, layout["blocks"])
+                    table["accepted"] = not any(
+                        issue in blocking_issues for issue in table["issues"]
+                    )
+                    normalized.append(table)
+                tables_by_page[page_number] = _deduplicate_tables(normalized)
+        except OcrError:
+            raise
+        except Exception as exc:
+            table_error = str(exc)
+            _log(f"camelot failed; preserving text layer: {exc}", verbose)
+    pages_data: list[dict[str, Any]] = []
+    for index, text in enumerate(texts):
+        pnum = pages[index] if index < len(pages) else index + 1
+        cleaned = general_cleanup(text) if not options.no_cleanup else text
+        page_tables = tables_by_page.get(pnum, [])
+        issues = []
+        issues.extend(table_page_issues.get(pnum, []))
+        if table_error:
+            issues.append("table_extraction_failed")
+        if (page_tables
+                and not any(table.get("accepted") for table in page_tables)
+                and any(not table.get("accepted") for table in page_tables)):
+            issues.append("table_extraction_rejected")
+        page_data = {
+            "n": pnum,
+            "source": "text_layer",
+            "mean_conf": 100.0,
+            "flag": None,
+            "text": cleaned,
+            "issues": issues,
+            "words": [],
+            "tables": page_tables,
+        }
+        if page_tables and any(table.get("accepted") for table in page_tables):
+            page_data["markdown"] = _compose_page_markdown(
+                layouts[pnum]["blocks"], page_tables
+            )
+        pages_data.append(page_data)
+    return pages_data
+
+
 def _process_file_once(
     path: str,
     options: RecognizeOptions,
@@ -2585,31 +2903,22 @@ def _process_file_once(
             options.pages, probe["pages"] if probe else 0, options.max_pages
         )
 
-    if options.skip_ocr and (
-        input_type == "image" or (probe and probe["needs_ocr"])
-    ):
-        selected_pages = page_range or (
-            [1]
-            if input_type == "image"
-            else list(range(1, (probe["pages"] if probe else 0) + 1))
-        )
-        return [{
-            "n": page_number,
-            "source": "skipped",
-            "mean_conf": None,
-            "flag": None,
-            "text": "",
-            "issues": [],
-            "words": [],
-            "skipped": True,
-            "skip_reason": "input requires OCR and --skip-ocr is enabled",
-        } for page_number in selected_pages]
+    # Pagewise split: keep native pages on the text-layer path and send only
+    # the remaining pages to an OCR engine. On a probe without per-page routes
+    # (e.g. an image input or a mocked probe) the whole selection follows the
+    # document-level decision so existing behavior is preserved.
+    selected_pages = page_range or (
+        [1] if input_type == "image" else list(range(1, (probe["pages"] if probe else 0) + 1))
+    )
+    native_pages, ocr_pages = _split_selected_pages(
+        selected_pages, probe, input_type
+    )
+
+    needs_ocr = bool(ocr_pages)
 
     # Validate the explicitly selected local engine even before a cache hit,
-    # but preserve the native text-PDF and --skip-ocr paths above/below.
-    if options.engine == "apple-vision" and (
-        input_type == "image" or (probe and probe["needs_ocr"])
-    ):
+    # but preserve the native text-PDF and --skip-ocr paths below.
+    if options.engine == "apple-vision" and needs_ocr:
         _require_engine("apple-vision", caps, options)
         if options.psm != DEFAULT_PSM:
             _fatal("apple-vision does not support a custom --psm setting.")
@@ -2637,7 +2946,16 @@ def _process_file_once(
         "flavor": options.table_flavor,
         "output_version": TABLE_OUTPUT_VERSION,
     }, sort_keys=True)
-    engine_context = f"{engine_context}|tables={table_context}" if engine_context else f"tables={table_context}"
+    route_context = json.dumps({
+        "native": native_pages,
+        "ocr": ocr_pages,
+        "skip_ocr": options.skip_ocr,
+    }, sort_keys=True)
+    engine_context = (
+        f"{engine_context}|tables={table_context}|routes={route_context}"
+        if engine_context
+        else f"tables={table_context}|routes={route_context}"
+    )
     cache_key = _sha1_key(
         path,
         options.engine,
@@ -2654,82 +2972,39 @@ def _process_file_once(
 
     pages_data: list[dict] = []
 
-    # Fast path: real text layer
+    # --skip-ocr: keep native pages, skip only the pages routed to OCR.
+    if options.skip_ocr and ocr_pages:
+        skipped = [
+            {
+                "n": page_number,
+                "source": "skipped",
+                "mean_conf": None,
+                "flag": None,
+                "text": "",
+                "issues": [],
+                "words": [],
+                "skipped": True,
+                "skip_reason": "page requires OCR and --skip-ocr is enabled",
+            }
+            for page_number in ocr_pages
+        ]
+        if native_pages:
+            native_data = _extract_native_pages(
+                path, native_pages, options, caps, verbose
+            )
+            pages_data = _merge_pagewise(native_data, skipped)
+        else:
+            pages_data = sorted(skipped, key=lambda page: page["n"])
+        return _cache_and_return(cache, cache_key, pages_data, probe)
+
+    # Fast path: every selected page has a usable embedded text layer.
     if (input_type == "pdf"
             and probe
-            and not probe["needs_ocr"]):
-        texts = extract_text_layer(path, page_range, caps)
-        selected_pages = page_range or list(range(1, probe["pages"] + 1))
-        layouts: dict[int, dict[str, Any]] = {}
-        tables_by_page: dict[int, list[dict[str, Any]]] = {}
-        table_page_issues: dict[int, list[str]] = {}
-        table_error = ""
-        if options.extract_tables:
-            try:
-                layouts = extract_text_layer_layout(path, selected_pages, caps)
-                raw_tables = extract_text_pdf_tables(
-                    path,
-                    selected_pages,
-                    options.table_flavor,
-                    verbose,
-                )
-                blocking_issues = {
-                    "table_too_small",
-                    "table_text_coverage_low",
-                    "table_numeric_coverage_low",
-                    "table_region_text_missing",
-                    "table_parse_quality_low",
-                }
-                for page_number, tables in raw_tables.items():
-                    layout = layouts.get(page_number)
-                    if not layout:
-                        table_page_issues.setdefault(page_number, []).append(
-                            "table_layout_missing"
-                        )
-                        continue
-                    normalized = []
-                    for table in tables:
-                        table["bbox"] = _normalize_camelot_bbox(
-                            table.pop("raw_bbox"), layout["height"]
-                        )
-                        table["issues"] = _validate_table(table, layout["blocks"])
-                        table["accepted"] = not any(
-                            issue in blocking_issues for issue in table["issues"]
-                        )
-                        normalized.append(table)
-                    tables_by_page[page_number] = _deduplicate_tables(normalized)
-            except OcrError:
-                raise
-            except Exception as exc:
-                table_error = str(exc)
-                _log(f"camelot failed; preserving text layer: {exc}", verbose)
-        for i, text in enumerate(texts):
-            pnum = (page_range[i] if page_range else i + 1)
-            cleaned = general_cleanup(text) if not options.no_cleanup else text
-            page_tables = tables_by_page.get(pnum, [])
-            issues = []
-            issues.extend(table_page_issues.get(pnum, []))
-            if table_error:
-                issues.append("table_extraction_failed")
-            if (page_tables
-                    and not any(table.get("accepted") for table in page_tables)
-                    and any(not table.get("accepted") for table in page_tables)):
-                issues.append("table_extraction_rejected")
-            page_data = {
-                "n": pnum,
-                "source": "text_layer",
-                "mean_conf": 100.0,
-                "flag": None,
-                "text": cleaned,
-                "issues": issues,
-                "words": [],
-                "tables": page_tables,
-            }
-            if page_tables and any(table.get("accepted") for table in page_tables):
-                page_data["markdown"] = _compose_page_markdown(
-                    layouts[pnum]["blocks"], page_tables
-                )
-            pages_data.append(page_data)
+            and native_pages
+            and not ocr_pages):
+        pages_data.extend(_extract_native_pages(
+            path, native_pages, options, caps, verbose
+        ))
         return _cache_and_return(cache, cache_key, pages_data, probe)
 
     # Automated vision path
@@ -2737,27 +3012,59 @@ def _process_file_once(
         _require_engine("vision", caps, options)
         caps.require_render()
         if input_type == "pdf":
-            rendered = render_pages(path, dpi, page_range, tmpdir, caps, verbose)
+            rendered = render_pages(path, dpi, ocr_pages, tmpdir, caps, verbose)
         else:
             rendered = [(1, path)]
-        combined_md = vision_ocr(
-            rendered,
-            vision_api_url=options.vision_api_url,
-            vision_api_key=options.vision_api_key,
-            vision_model=options.vision_model,
-            vision_prompt=options.vision_prompt,
-            timeout=options.timeout,
-            verbose=verbose,
+        pagewise = (
+            input_type == "pdf"
+            and bool(native_pages)
+            and len(ocr_pages) != len(selected_pages)
         )
-        pages_data.append({"n": 0, "source": "vision", "mean_conf": None,
-                            "flag": None, "text": combined_md,
-                            "markdown": combined_md, "issues": [], "words": []})
+        if pagewise:
+            # Pagewise: the vision engine returns one combined block per call,
+            # so ask it per OCR page. This lets native and OCR pages interleave
+            # in original order instead of collapsing into a single n=0 block.
+            for page_number, img_path in rendered:
+                page_md = vision_ocr(
+                    [(page_number, img_path)],
+                    vision_api_url=options.vision_api_url,
+                    vision_api_key=options.vision_api_key,
+                    vision_model=options.vision_model,
+                    vision_prompt=options.vision_prompt,
+                    timeout=options.timeout,
+                    verbose=verbose,
+                )
+                pages_data.append({
+                    "n": page_number, "source": "vision", "mean_conf": None,
+                    "flag": None, "text": page_md, "markdown": page_md,
+                    "issues": [], "words": [],
+                })
+        else:
+            combined_md = vision_ocr(
+                rendered,
+                vision_api_url=options.vision_api_url,
+                vision_api_key=options.vision_api_key,
+                vision_model=options.vision_model,
+                vision_prompt=options.vision_prompt,
+                timeout=options.timeout,
+                verbose=verbose,
+            )
+            pages_data.append({"n": 0, "source": "vision", "mean_conf": None,
+                                "flag": None, "text": combined_md,
+                                "markdown": combined_md, "issues": [], "words": []})
+        if native_pages:
+            native_data = _extract_native_pages(
+                path, native_pages, options, caps, verbose
+            )
+            return _cache_and_return(
+                cache, cache_key, _merge_pagewise(native_data, pages_data), probe
+            )
         return _cache_and_return(cache, cache_key, pages_data, probe)
 
     # Local Apple Vision path (explicit opt-in, no API fallback).
     if options.engine == "apple-vision":
         rendered = (
-            render_pages(path, dpi, page_range, tmpdir, caps, verbose)
+            render_pages(path, dpi, ocr_pages, tmpdir, caps, verbose)
             if input_type == "pdf" else [(1, path)]
         )
         for pnum, img_path in rendered:
@@ -2770,13 +3077,20 @@ def _process_file_once(
                 "flag": "review-vision" if issues else None,
                 "text": cleaned, "issues": issues, "words": lines,
             })
+        if native_pages:
+            native_data = _extract_native_pages(
+                path, native_pages, options, caps, verbose
+            )
+            return _cache_and_return(
+                cache, cache_key, _merge_pagewise(native_data, pages_data), probe
+            )
         return _cache_and_return(cache, cache_key, pages_data, probe)
 
     # EasyOCR path
     if options.engine == "easyocr":
         _require_engine("easyocr", caps, options)
         if input_type == "pdf":
-            rendered = render_pages(path, dpi, page_range, tmpdir, caps, verbose)
+            rendered = render_pages(path, dpi, ocr_pages, tmpdir, caps, verbose)
         else:
             rendered = [(1, path)]
         for pnum, img_path in rendered:
@@ -2790,13 +3104,20 @@ def _process_file_once(
                 "mean_conf": round(conf, 1), "flag": flag,
                 "text": cleaned, "issues": issues, "words": words,
             })
+        if native_pages:
+            native_data = _extract_native_pages(
+                path, native_pages, options, caps, verbose
+            )
+            return _cache_and_return(
+                cache, cache_key, _merge_pagewise(native_data, pages_data), probe
+            )
         return _cache_and_return(cache, cache_key, pages_data, probe)
 
     # PaddleOCR path (opt-in)
     if options.engine == "paddleocr":
         _require_engine("paddleocr", caps, options)
         if input_type == "pdf":
-            rendered = render_pages(path, dpi, page_range, tmpdir, caps, verbose)
+            rendered = render_pages(path, dpi, ocr_pages, tmpdir, caps, verbose)
         else:
             rendered = [(1, path)]
 
@@ -2817,13 +3138,20 @@ def _process_file_once(
                 "mean_conf": round(conf, 1), "flag": flag,
                 "text": cleaned, "issues": issues, "words": words,
             })
+        if native_pages:
+            native_data = _extract_native_pages(
+                path, native_pages, options, caps, verbose
+            )
+            return _cache_and_return(
+                cache, cache_key, _merge_pagewise(native_data, pages_data), probe
+            )
         return _cache_and_return(cache, cache_key, pages_data, probe)
 
     # Full document parsing with PaddleOCR-VL and an MLX-served VLM stage.
     if options.engine == "paddleocr-vl-mlx":
         _require_engine("paddleocr-vl-mlx", caps, options)
         if input_type == "pdf":
-            rendered = render_pages(path, dpi, page_range, tmpdir, caps, verbose)
+            rendered = render_pages(path, dpi, ocr_pages, tmpdir, caps, verbose)
         else:
             rendered = [(1, path)]
         for pnum, img_path in rendered:
@@ -2844,6 +3172,13 @@ def _process_file_once(
                 "issues": [],
                 "words": [],
             })
+        if native_pages:
+            native_data = _extract_native_pages(
+                path, native_pages, options, caps, verbose
+            )
+            return _cache_and_return(
+                cache, cache_key, _merge_pagewise(native_data, pages_data), probe
+            )
         return _cache_and_return(cache, cache_key, pages_data, probe)
 
     if options.engine != "tesseract":
@@ -2852,7 +3187,7 @@ def _process_file_once(
     # Tesseract
     caps.require_ocr()
     if input_type == "pdf":
-        rendered = render_pages(path, dpi, page_range, tmpdir, caps, verbose)
+        rendered = render_pages(path, dpi, ocr_pages, tmpdir, caps, verbose)
     else:
         rendered = [(1, path)]
 
@@ -2883,6 +3218,13 @@ def _process_file_once(
         _log(f"page {pnum}: {len(words)} words, conf={conf:.1f}, {elapsed:.1f}s"
              + (f" [FLAGGED: {flag}]" if flag else ""), verbose)
 
+    if native_pages:
+        native_data = _extract_native_pages(
+            path, native_pages, options, caps, verbose
+        )
+        return _cache_and_return(
+            cache, cache_key, _merge_pagewise(native_data, pages_data), probe
+        )
     return _cache_and_return(cache, cache_key, pages_data, probe)
 
 
@@ -2892,8 +3234,18 @@ def _cache_and_return(
     pages_data: list[dict],
     probe: dict[str, Any] | None,
 ) -> list[dict]:
-    """Stamp the text-layer-rejected marker, persist, and return pages."""
-    if probe and probe.get("text_layer_rejected"):
+    """Stamp the text-layer-rejected marker on affected pages, persist, return."""
+    page_routes = (probe or {}).get("page_routes")
+    if page_routes:
+        rejected_pages = {
+            route["page"] for route in page_routes if route.get("text_layer_rejected")
+        }
+        for page in pages_data:
+            if page.get("n") in rejected_pages:
+                issues = page.setdefault("issues", [])
+                if "text_layer_rejected" not in issues:
+                    issues.append("text_layer_rejected")
+    elif probe and probe.get("text_layer_rejected"):
         for page in pages_data:
             issues = page.setdefault("issues", [])
             if "text_layer_rejected" not in issues:
@@ -2968,7 +3320,16 @@ def process_file(
         initial_probe = probe_pdf(path, caps, options.verbose)
         if initial_probe.get("status") == "blocked":
             _fatal(initial_probe["reason"], EXIT_BAD_ARGS)
-        if not initial_probe["needs_ocr"]:
+        total = initial_probe["pages"]
+        selected_pages = _resolve_page_range(
+            options.pages, total, options.max_pages
+        ) or list(range(1, total + 1))
+        _native, ocr_pages = _split_selected_pages(
+            selected_pages, initial_probe, "pdf"
+        )
+        # Native pages never need an OCR engine, so skip strict escalation when
+        # every selected page already has a usable text layer.
+        if not ocr_pages:
             return _process_file_once(path, options, caps, cache, tmpdir)
 
     for engine in (options.engine, *options.auto_escalate):

@@ -36,6 +36,29 @@ separate probe executable exists. Each object reports `needs_ocr`, the
 A dense but unreadable embedded text layer (broken/`ToUnicode`-less fonts) is
 rejected and routed to OCR rather than emitting glyph soup.
 
+The same output carries the per-page decision: `routing` (`native_pages`,
+`ocr_pages`, `counts`) and `page_routes` (one entry per page with `route`
+`native` or `ocr`, `chars`, `rasterized`, `image_coverage`, `text_layer_rejected`,
+and `reason`). Routing is decided per page, so one PDF can mix native and scan
+pages.
+
+## Pagewise PDF routing
+
+PDF processing is pagewise. A page with any readable native text stays on the
+local text-layer path and may feed Camelot, however short — a title-only cover or
+heading page is never sent to OCR. Only pages whose text is missing or unreadable
+are rendered and sent to the selected OCR engine. For a text-less page, routing
+uses placed raster image coverage: a page-dominating scan is marked `rasterized`;
+a text-less page with little/no raster image (blank **or** vector-rendered text)
+is still routed to OCR but reported as `blank not proven`, never asserted blank.
+Incidental art such as a logo on a readable page never outweighs the text.
+Original order and 1-based page numbering are preserved, so a text → table → scan
+document returns pages `1..N` with the scan pages carrying an OCR `source`.
+Native pages never reach an OCR engine, vision API, or model. `--format json`
+mirrors the routing under `report.routing` and adds `schema_version`. `--probe`
+reports `needs_ocr` true only when at least one page routes to OCR; a fully native
+document reports `needs_ocr: false`.
+
 ## Native text-PDF tables
 
 Camelot is a local text-PDF stage, not an OCR engine. It runs automatically only
@@ -77,8 +100,10 @@ text layer is rejected, or native extraction cannot access the visual structure.
 - Duplicate engines and baseline engine are omitted.
 
 With escalation configured, all requested engine dependencies are validated
-before baseline OCR. Flagged pages then run through every chain engine in strict
-order. Local candidates compete by unflagged status, confidence, then word
+before baseline OCR. Only eligible pages are escalated: pages routed to OCR run
+through every chain engine in strict order, while native text pages never touch
+an engine. A fully native document requires no engine and no escalation
+dependency. Local candidates compete by unflagged status, confidence, then word
 count; `vision` becomes final candidate when present. Each selected page records
 baseline, flag reasons, attempts, and selected source under `decision`.
 

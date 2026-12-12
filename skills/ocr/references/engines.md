@@ -77,8 +77,8 @@ better accuracy/speed on untested documents.
 
 ## Native Camelot table stage
 
-Camelot runs only after the text-layer readability gate accepts a PDF. It is not
-an OCR engine and does not participate in `--auto-escalate`.
+Camelot runs only on pages whose text-layer readability gate accepts them. It is
+not an OCR engine and does not participate in `--auto-escalate`.
 
 | Flavor | Best use |
 |---|---|

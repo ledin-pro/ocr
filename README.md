@@ -97,6 +97,51 @@ non-stream page results are compared with a `stream` candidate. Override with
 The `ml` flavor is intentionally unsupported because this path must not require
 a visual model.
 
+### Pagewise routing
+
+PDF processing decides routing per page, not per document. A page with any
+readable native text stays on the local text-layer path (and may feed Camelot),
+however short — a title-only cover page or a heading page is never sent to OCR.
+Only pages whose text is missing or unreadable are rendered and handed to the
+selected OCR engine. For a page with no embedded text, routing uses the placed
+raster image coverage: a page-dominating scan (most of the page) is marked
+`rasterized`, while a text-less page with little/no raster image (which may be
+blank **or** carry vector-rendered text) is still routed to OCR but reported
+honestly as `blank not proven`. Incidental art such as a logo on an otherwise
+readable page never outweighs the text. Original order and 1-based page
+numbering are preserved, so a text → table → scan document comes back as pages
+`1..N` with the scan pages carrying an OCR source. Native pages never reach an
+engine, vision API, or model.
+
+`ocr --probe` reports the machine-readable decision in two additive fields:
+
+```json
+{
+  "needs_ocr": true,
+  "has_text_layer": true,
+  "routing": {"pages": 3, "native_pages": [1, 2], "ocr_pages": [3],
+              "counts": {"native": 2, "ocr": 1, "pages": 3}},
+  "page_routes": [
+    {"page": 1, "chars": 13, "route": "native", "text_layer_rejected": false,
+     "rasterized": false, "image_coverage": 0.0, "reason": "usable text layer"},
+    {"page": 3, "chars": 0, "route": "ocr", "text_layer_rejected": false,
+     "rasterized": true, "image_coverage": 1.0,
+     "reason": "raster image covers 1.0 of the page; no embedded text"}
+  ]
+}
+```
+
+`--format json` mirrors this under `report.routing` (`native_pages`, `ocr_pages`,
+`counts`) and adds top-level `schema_version`. `needs_ocr` is true only when at
+least one page routes to OCR; a fully native document reports
+`needs_ocr: false`.
+
+Strict escalation is unchanged and now applies only to eligible pages: the
+whole run still validates every chain engine before baseline work, but OCR
+pages are the only pages retried through the chain, in order. Dependencies are
+not required for a fully native document, where no engine runs. Attempt failure
+still stops the run and prevents the workflow-cache write.
+
 `--auto-escalate` overrides `OCR_AUTO_ESCALATE`. Both accept an ordered,
 comma-separated chain such as `easyocr,vision`. OCR validates every dependency
 before baseline work. Flagged pages run through every engine in chain, in order.
